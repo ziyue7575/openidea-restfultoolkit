@@ -175,15 +175,6 @@ pub fn signature(text: &str) -> u64 {
     hash
 }
 
-/// 参数：`line` 为一行源码。
-/// 核心流程：这一行带的是不是类级 `@RequestMapping`；是则返回它括号内第一个双引号串。
-fn class_mapping_on(line: &str) -> Option<String> {
-    if !line.contains("RequestMapping") {
-        return None;
-    }
-    scan::first_quoted(line)
-}
-
 /// 参数：一行源码。
 /// 核心流程：跳过字符串与注释后统计花括号走向：`}` 记 +1、`{` 记 -1。
 /// 从端点往文件头回看时，累计为负的那一行就是打开了外层块的 `{`。
@@ -217,14 +208,14 @@ fn declaration_mapping(lines: &[&str], open: usize) -> Option<String> {
     loop {
         let cur = lines[i].trim();
         if scan::is_type_line(cur) {
-            if let Some(found) = class_mapping_on(cur) {
+            if let Some(found) = scan::request_mapping_path(cur) {
                 return Some(found);
             }
             // 声明上方的注解块（可夹空行与注释行）
             let mut j = i;
             while j > 0 {
                 let prev = lines[j - 1].trim();
-                if let Some(found) = class_mapping_on(prev) {
+                if let Some(found) = scan::request_mapping_path(prev) {
                     return Some(found);
                 }
                 if prev.starts_with('@') || prev.is_empty() || prev.starts_with("//") || prev.starts_with('*') {

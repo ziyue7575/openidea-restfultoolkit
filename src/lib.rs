@@ -1872,10 +1872,10 @@ fn looks_like_fastapi(text: &str) -> bool {
     scan::looks_like_fastapi(text)
 }
 
-/// 解析器版本：改变解析行为时自增，旧索引会被整份丢弃并全量重解析。
-pub const PARSER_VERSION: &str = "5";
+/// 解析器版本：改变解析行为时自增，使现有路由在下次刷新时全量重解析。
+pub const PARSER_VERSION: &str = "6";
 
-/// 落盘格式：`{"parser_version": "5", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "6", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -2765,6 +2765,32 @@ public class UserController {
         RestfulToolkit::default().run_command(CMD_COPY_MANY_URLS, &host.invocation(), None).unwrap();
         let copied = host.clipboard().unwrap_or_default();
         assert_eq!(copied, "http://localhost:8080/api/v1/users/{id}\n\nhttp://localhost:8080/api/v1/others", "{copied}");
+    }
+
+    #[test]
+    fn spring_mapping_paths_ignore_name_in_copied_url_and_index() {
+        let host = MockHost::install();
+        let mut plugin = RestfulToolkit::default();
+        for (class_args, prefix) in [
+            (r#"name = "操控3", value = {"web/operate", "mapi/operate"}"#, "/web/operate"),
+            (r#"value = {"web/operate", "mapi/operate"}, name = "操控3""#, "/web/operate"),
+            (r#"name = "操控3", path = "web/operate""#, "/web/operate"),
+            (r#"name = "操控3""#, ""),
+        ] {
+            for mapping in ["RequestMapping", "PostMapping", "GetMapping"] {
+                let source = format!(
+                    "@RestController(\"controller\") @RequestMapping({class_args})\npublic class C {{\n    @{mapping}(name = \"方法\", path = \"status\")\n    public void status() {{\n    }}\n}}\n"
+                );
+                let path = "/project/C.java";
+                host.open_editor(path, "java", &source, &[]);
+                plugin.run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
+                assert_eq!(url_of(&host), format!("http://localhost:8080{prefix}/status"));
+
+                let index = index::RouteIndex::from_files(vec![(path.to_string(), source)]);
+                assert_eq!(index.routes.len(), 1);
+                assert_eq!(index.routes[0].path, format!("{prefix}/status"));
+            }
+        }
     }
 
     #[test]
