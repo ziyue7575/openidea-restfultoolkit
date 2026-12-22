@@ -258,7 +258,7 @@ impl Plugin for RestfulToolkit {
                 let lines: Vec<String> = result
                     .hits
                     .iter()
-                    .map(|hit| format!("[{}] {} {}  ← {}:{}", hit.tag, hit.method, hit.path, hit.file, hit.line))
+                    .map(|hit| format!("{}  ← {}:{}", hit.title(), hit.file, hit.line))
                     .collect();
                 Ok(Some(lines.join("\n")))
             }
@@ -336,7 +336,7 @@ pub(crate) fn parse_search_request(text: &str) -> Result<SearchRequest, SearchRe
 }
 
 impl SearchProvider for RestfulToolkit {
-    /// 参数：`_category` 为分类 id（本插件只有 routes），`query` 为 URL 片段（可带 `*`），
+    /// 参数：`_category` 为分类 id（本插件只有 routes），`query` 为名称或路径搜索词（可带 `*`），
     /// `limit` 为条数上限，`ctx` 用于剥离 context-path 与校验跳转目标。
     /// 核心流程：交给统一搜索内核 → 转成宿主的 `Location` 结果，首条超限时置 `has_more`。
     fn search(&mut self, _category: &str, query: &str, limit: u32, ctx: &Invocation) -> Result<SearchPage, Error> {
@@ -349,8 +349,8 @@ impl SearchProvider for RestfulToolkit {
             .map(|hit| {
                 let line = hit.line.saturating_sub(1);
                 SearchItem {
+                    title: hit.title(),
                     id: hit.key,
-                    title: format!("[{}] {} {}", hit.tag, hit.method, hit.path),
                     description: Some(hit.description),
                     target: SearchTarget::Location(Location {
                         path: hit.file,
@@ -371,12 +371,23 @@ pub(crate) struct RouteHit {
     pub method: String,
     pub path: String,
     pub handler: String,
+    pub name: Option<String>,
     /// 跳转目标文件（有效 jump 优先，否则声明文件）。
     pub file: String,
     /// 跳转目标行（1 基）。
     pub line: u32,
     /// 兼容既有 Search Everywhere 的展示描述。
     pub description: String,
+}
+
+impl RouteHit {
+    fn title(&self) -> String {
+        let title = format!("[{}] {} {}", self.tag, self.method, self.path);
+        match &self.name {
+            Some(name) => format!("{title} — {name}"),
+            None => title,
+        }
+    }
 }
 
 /// 统一搜索结果：结构化命中列表、过滤后总数与是否被 limit 截断。
@@ -401,7 +412,7 @@ pub(crate) fn route_target(route: &index::Route, ctx: &Invocation) -> (String, u
 }
 
 /// 参数：`index` 为路由索引，`query` 为查询原文，`limit` 为最大命中数，`ctx` 为调用上下文。
-/// 核心流程：剥离完整 URL / context-path → 解析 ext/fw 过滤 → 匹配路径/文件/模块/方法/handler →
+/// 核心流程：剥离完整 URL / context-path → 解析 ext/fw 过滤 → 匹配名称、路径及来源 →
 /// 过滤后为空且是隐式后缀时按原样重试 → 空查询按模块分组、其余按路径稳定排序 →
 /// 截到 `limit` 并返回结构化命中与 `has_more`。
 pub(crate) fn search_routes(
@@ -412,10 +423,8 @@ pub(crate) fn search_routes(
 ) -> RouteSearchResult {
     let mut needle = path_part(query.trim());
     let context = context_path(ctx);
-    if !context.is_empty() {
-        if let Some(rest) = needle.strip_prefix(&context) {
-            needle = rest.to_string();
-        }
+    if !context.is_empty() && needle.get(..context.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&context)) {
+        needle = needle[context.len()..].to_string();
     }
     let raw = needle.clone();
     let (needle, filter, explicit) = parse_search_query(&needle);
@@ -423,8 +432,8 @@ pub(crate) fn search_routes(
         index
             .routes
             .iter()
-            .filter(|route| search_hit(route, needle))
             .filter(|route| filter.is_none_or(|filter| route_matches_filter(route, filter)))
+            .filter(|route| search_hit(route, needle))
             .cloned()
             .collect()
     };
@@ -463,6 +472,7 @@ pub(crate) fn search_routes(
                 method: route.method,
                 path: route.path,
                 handler: route.handler,
+                name: route.name,
                 file,
                 line,
                 description,
@@ -493,39 +503,43 @@ fn path_part(query: &str) -> String {
     }
 }
 
-/// 参数：`path` 为路由路径，`needle` 为搜索词（为空表示要默认建议）。
+/// 参数：`path` 为路由路径，`needle` 为已转小写的搜索词（为空表示要默认建议）。
 /// 核心流程：空查询全命中；含 `*` 走通配（`*` 匹配任意串），否则大小写不敏感子串。
 fn matches_query(path: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
     let path = path.to_lowercase();
-    let needle = needle.to_lowercase();
     if needle.contains('*') {
-        wildcard(&needle, &path)
+        wildcard(needle, &path)
     } else {
         // 根路径 `/` 的「反向包含」会把任何查询都命中，必须排除空路径与前缀。
         let literal = literal_prefix(&path);
-        path.contains(&needle)
+        path.contains(needle)
             || (path != "/" && !path.is_empty() && needle.contains(&path))
             || (!literal.is_empty() && needle.contains(literal))
     }
 }
 
-/// 参数：`path` 为路由路径。
-/// 核心流程：截到第一个 `{` 之前（去掉尾部 `/`），用来把「贴进来的完整 URL」按字面前缀命中。
-/// 参数：`route` 为一条路由，`needle` 为搜索词。
-/// 核心流程：路径、声明文件、跳转目标文件与模块名都参与匹配，便于按目录名找路由。
+/// 名称在前、地址在后按字符顺序匹配，并兼容现有路径通配符与来源搜索。
 pub(crate) fn search_hit(route: &index::Route, needle: &str) -> bool {
     let lower = needle.to_lowercase();
-    matches_query(&route.path, needle)
-        || matches_query(&route.file, needle)
-        || matches_query(route_file(route), needle)
-        || matches_query(&tree::module_of(&route.file), needle)
+    matches_query(&route.path, &lower)
+        || (!lower.contains('*') && matches_route_text(route, &lower))
+        || matches_query(&route.file, &lower)
+        || matches_query(route_file(route), &lower)
+        || matches_query(&tree::module_of(&route.file), &lower)
         || (!lower.is_empty()
             && (route.method.to_lowercase().contains(&lower) || route.handler.to_lowercase().contains(&lower)))
 }
 
+fn matches_route_text(route: &index::Route, needle: &str) -> bool {
+    let name = route.name.as_deref().unwrap_or_default();
+    let mut text = name.chars().chain([' ']).chain(route.path.chars()).flat_map(char::to_lowercase);
+    needle.chars().all(|wanted| text.any(|ch| ch == wanted))
+}
+
+/// 取路径变量之前的字面前缀，用于匹配粘贴进来的完整 URL。
 fn literal_prefix(path: &str) -> &str {
     let head = match path.find('{') {
         Some(at) => &path[..at],
@@ -827,6 +841,7 @@ impl RestfulToolkit {
                     "method": hit.method,
                     "path": hit.path,
                     "handler": hit.handler,
+                    "name": hit.name,
                     "file": hit.file,
                     "line": hit.line,
                     "location": format!("{}:{}", hit.file, hit.line),
@@ -1873,9 +1888,9 @@ fn looks_like_fastapi(text: &str) -> bool {
 }
 
 /// 解析器版本：改变解析行为时自增，使现有路由在下次刷新时全量重解析。
-pub const PARSER_VERSION: &str = "6";
+pub const PARSER_VERSION: &str = "7";
 
-/// 落盘格式：`{"parser_version": "6", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "7", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -2379,6 +2394,7 @@ mod tests {
             method: "ANY".into(),
             path: path.into(),
             handler: "h".into(),
+            name: None,
             line: 3,
             file: file.into(),
             unresolved: false,
@@ -2587,6 +2603,52 @@ public class UserController {
             "完整 URL 去掉 scheme/host/port 后按前缀命中"
         );
         assert!(plugin.search("routes", "nothing", 10, &host.invocation()).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn search_matches_ordered_characters_across_spring_route_names_and_paths() {
+        let host = MockHost::install();
+        host.add_file("src/GimbalController.java", r#"
+@RestController
+@RequestMapping("/web/device/gimbal/operate")
+class GimbalController {
+    /** 被注解名称覆盖的文档 */
+    @PostMapping(
+        name = "转动云台到指定姿态, msgId = 100",
+        path = "/rotateGimbalAction"
+    )
+    public void rotate() {}
+
+    /**
+     * 查看云台当前角度, msgId = 101
+     * @param device 设备编号
+     */
+    @Deprecated
+    @GetMapping(path = "/readGimbalAngle", name = " ")
+    public void angle(String device) {}
+
+    @GetMapping("/status")
+    public void status() {}
+}
+"#);
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_REFRESH_INDEX, &host.invocation(), None).unwrap();
+        let index = current_index(&host);
+        let ctx = host.invocation();
+        let result = search_routes(&index, "云台姿态rOTATEGimbALAction", 10, &ctx);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.hits[0].path, "/web/device/gimbal/operate/rotateGimbalAction");
+        assert_eq!(result.hits[0].name.as_deref(), Some("转动云台到指定姿态, msgId = 100"));
+        assert_eq!(search_routes(&index, "WEBDVCRotAct", 10, &ctx).total, 1);
+        for query in ["姿态云台", "被注解名称覆盖的文档", "设备编号", "姿态姿态", "rotateGimbalAction云台"] {
+            assert_eq!(search_routes(&index, query, 10, &ctx).total, 0, "{query}");
+        }
+        let page = plugin.search("routes", "云台角度READangle ext:java", 10, &ctx).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.items[0].title.ends_with("查看云台当前角度, msgId = 101"));
+        let popup = plugin.search_response(1, "云台角度READangle", &ctx);
+        assert_eq!(popup["items"][0]["name"], "查看云台当前角度, msgId = 101");
+        assert!(search_routes(&index, "/status", 10, &ctx).hits[0].name.is_none());
     }
 
     #[test]
@@ -3850,6 +3912,7 @@ export default [
             method: method.into(),
             path: path.into(),
             handler: handler.into(),
+            name: None,
             line: 3,
             file: "/project/src/UserController.java".into(),
             unresolved: false,
@@ -3875,6 +3938,7 @@ export default [
                 method: "GET".into(),
                 path: format!("/api/users/{i:05}"),
                 handler: "get".into(),
+                name: None,
                 line: 1,
                 file: "/project/A.java".into(),
                 unresolved: false,

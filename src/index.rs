@@ -15,6 +15,8 @@ pub struct Route {
     pub method: String,
     pub path: String,
     pub handler: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub line: u32,
     pub file: String,
     /// 路径没能静态解析（原文保留），复制 URL 时据此提示。
@@ -141,6 +143,7 @@ fn routes_from(file: &str, text: &str, endpoints: Vec<scan::Endpoint>) -> Vec<Ro
             method: verb(&endpoint.http_method).to_string(),
             path,
             handler: endpoint.handler,
+            name: endpoint.name,
             line: endpoint.line,
             file: file.to_string(),
             unresolved: endpoint.unresolved,

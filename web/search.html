@@ -291,7 +291,7 @@
         var primary = document.createElement("div");
         primary.className = "primary";
         primary.appendChild(makeSpan("path", item.path || ""));
-        if (item.handler) primary.appendChild(makeSpan("handler", item.handler));
+        if (item.name || item.handler) primary.appendChild(makeSpan("handler", item.name || item.handler));
         body.appendChild(primary);
         var secondary = document.createElement("div");
         secondary.className = "secondary";
