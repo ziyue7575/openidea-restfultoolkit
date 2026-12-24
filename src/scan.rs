@@ -30,11 +30,11 @@ pub struct Endpoint {
 /// 参数：`text` 为 Java 源码全文。
 /// 取首个 `@RequestMapping` 的第一个映射路径；没有则返回空串。
 pub fn class_base_path(text: &str) -> String {
-    text.lines().find_map(request_mapping_path).unwrap_or_default()
+    text.lines().find_map(request_mapping_paths).and_then(|paths| paths.into_iter().next()).unwrap_or_default()
 }
 
 /// 从行首注解中查找 `@RequestMapping`，复用方法级映射的路径参数解析。
-pub(crate) fn request_mapping_path(line: &str) -> Option<String> {
+pub(crate) fn request_mapping_paths(line: &str) -> Option<Vec<String>> {
     let mut rest = line.trim_start();
     while let Some(annotation) = rest.strip_prefix('@') {
         let name_end = annotation.find(|c: char| c == '(' || c.is_whitespace())
@@ -46,7 +46,7 @@ pub(crate) fn request_mapping_path(line: &str) -> Option<String> {
         }
         let end = crate::js_source::balanced_end(tail, 0)?;
         if annotation_short_name(&annotation[..name_end]) == "RequestMapping" {
-            return value_paths(&tail[1..end - 1]).0.into_iter().next();
+            return Some(value_paths(&tail[1..end - 1]).0);
         }
         rest = tail[end..].trim_start();
     }

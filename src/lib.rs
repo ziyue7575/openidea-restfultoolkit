@@ -73,6 +73,9 @@ const CMD_COPY_FULL_URL: &str = "copy-full-url";
 /// 命令 id：复制 URL 路径。
 const CMD_COPY_URL_PATH: &str = "copy-url-path";
 
+/// 命令 id：复制当前方法的全部 URL 路径。
+const CMD_COPY_ALL_URL_PATHS: &str = "copy-all-url-paths";
+
 /// 命令 id：重建路由索引。
 const CMD_REFRESH_INDEX: &str = "refresh-index";
 
@@ -228,6 +231,21 @@ impl Plugin for RestfulToolkit {
                 let path = path_part(&full_url);
                 let note = copy_text(&path)?;
                 Ok(Some(format!("{note} {path}")))
+            }
+            CMD_COPY_ALL_URL_PATHS => {
+                let (base, prefixes, endpoints) = resolve_method(ctx)?;
+                let mut paths = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for prefix in &prefixes {
+                    for endpoint in &endpoints {
+                        let path = path_part(&url::join_url(&base, prefix, &endpoint.path));
+                        if seen.insert(path.clone()) {
+                            paths.push(path);
+                        }
+                    }
+                }
+                let note = copy_text(&paths.join("\n"))?;
+                Ok(Some(format!("{note}: {} URLs", paths.len())))
             }
             CMD_REFRESH_INDEX => {
                 self.details.clear();
@@ -1288,7 +1306,8 @@ fn request_from_endpoint(ctx: &Invocation) -> Result<(String, String, Option<Str
         Some(project) => base_url(project)?,
         None => default_base_url(),
     };
-    let base_path = index::class_path_above(&text, endpoint.line);
+    let base_path = index::class_paths_above(&text, endpoint.line)
+        .and_then(|paths| paths.into_iter().next()).unwrap_or_default();
     let url = url::join_url(&base, &base_path, &endpoint.path);
     let url = http::apply_path_vars(&url, &[]);
     let url = http::append_query(&url, &params::query_string(&list, lookup));
@@ -1451,11 +1470,17 @@ fn copy_body(ctx: &Invocation) -> Result<String, Error> {
 /// 核心流程：取编辑器全文与「光标所在方法」的映射（没有就以文件首个映射兜底），
 /// 供 copy-full-url / query / body / send 复用；缺编辑器或无映射报可读错误。
 fn current_method(ctx: &Invocation) -> Result<(String, scan::Endpoint), Error> {
+    let (text, endpoints, line) = editor_endpoints(ctx)?;
+    let endpoint = pick_endpoint(&endpoints, line).ok_or_else(|| tr("No route at the caret"))?;
+    Ok((text, endpoint.clone()))
+}
+
+fn editor_endpoints(ctx: &Invocation) -> Result<(String, Vec<scan::Endpoint>, u32), Error> {
     let editor = ctx.editor().ok_or("请在 Java 编辑器中运行：当前没有可读取的文件")?;
     let text = editor.document()?.text;
     let line = cursor_line(&editor);
-    let endpoint = pick_endpoint(scan::scan_any(&editor.path(), &text), line).ok_or(tr("No route at the caret"))?;
-    Ok((text, endpoint))
+    let endpoints = scan::scan_any(&editor.path(), &text);
+    Ok((text, endpoints, line))
 }
 
 /// 参数：`editor` 为聚焦编辑器。
@@ -1466,9 +1491,8 @@ fn cursor_line(editor: &TextEditor) -> u32 {
 
 /// 参数：`endpoints` 为文件内的端点，`line` 为光标行（1 基）。
 /// 核心流程：取注解行不晚于光标行的最后一条（即光标所在方法）；都不满足时回落第一条。
-fn pick_endpoint(endpoints: Vec<scan::Endpoint>, line: u32) -> Option<scan::Endpoint> {
-    let chosen = endpoints.iter().rfind(|endpoint| endpoint.line <= line).cloned();
-    chosen.or_else(|| endpoints.into_iter().next())
+fn pick_endpoint(endpoints: &[scan::Endpoint], line: u32) -> Option<&scan::Endpoint> {
+    endpoints.iter().rfind(|endpoint| endpoint.line <= line).or_else(|| endpoints.first())
 }
 
 /// 参数：`ctx` 为调用上下文。
@@ -1629,18 +1653,28 @@ fn copy_many_urls(ctx: &Invocation) -> Result<String, Error> {
     Ok(format!("{note}: {} URLs", urls.len()))
 }
 
-/// 参数：`ctx` 为命令调用上下文。
-/// 核心流程：取聚焦编辑器全文 → `scan::scan_file` 找映射方法 → 类级路径取该方法上方
-/// 最近的 `@RequestMapping` → 与 `base_url` 一起交给 `url::join_url` 拼装。
+/// 单条复制按声明顺序取首个类级路径和首个方法级路径。
 fn resolve(ctx: &Invocation) -> Result<(scan::Endpoint, String), Error> {
-    let (text, endpoint) = current_method(ctx)?;
+    let (base, prefixes, endpoints) = resolve_method(ctx)?;
+    let endpoint = endpoints.into_iter().next().ok_or_else(|| tr("No route at the caret"))?;
+    let prefix = prefixes.first().map_or("", String::as_str);
+    let full_url = url::join_url(&base, prefix, &endpoint.path);
+    Ok((endpoint, full_url))
+}
+
+/// 解析当前方法和所属类的映射，保留路径的声明顺序。
+fn resolve_method(ctx: &Invocation) -> Result<(String, Vec<String>, Vec<scan::Endpoint>), Error> {
+    let (text, mut endpoints, cursor) = editor_endpoints(ctx)?;
+    let selected = pick_endpoint(&endpoints, cursor).ok_or_else(|| tr("No route at the caret"))?;
+    let line = selected.line;
+    let handler = selected.handler.clone();
+    endpoints.retain(|endpoint| endpoint.line == line && endpoint.handler == handler);
     let base = match ctx.project() {
         Some(project) => base_url(&project)?,
         None => default_base_url(),
     };
-    let base_path = index::class_path_above(&text, endpoint.line);
-    let full_url = url::join_url(&base, &base_path, &endpoint.path);
-    Ok((endpoint, full_url))
+    let prefixes = index::class_paths_above(&text, line).unwrap_or_else(|| vec![String::new()]);
+    Ok((base, prefixes, endpoints))
 }
 
 /// 参数：`ctx` 为命令调用上下文。
@@ -1897,9 +1931,9 @@ fn looks_like_fastapi(text: &str) -> bool {
 }
 
 /// 解析器版本：改变解析行为时自增，使现有路由在下次刷新时全量重解析。
-pub const PARSER_VERSION: &str = "7";
+pub const PARSER_VERSION: &str = "8";
 
-/// 落盘格式：`{"parser_version": "7", "routes": [...]}`。
+/// 落盘格式：`{"parser_version": "8", "routes": [...]}`。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredIndex {
     #[serde(default)]
@@ -2456,6 +2490,46 @@ public class UserController {
     }
 
     #[test]
+    fn copies_mapping_combinations_for_the_current_method_in_declaration_order() {
+        let host = MockHost::install();
+        let source = r#"@RestController
+@RequestMapping(
+    name = "摄像头",
+    value = {"web", "mapi", "admin"}
+)
+class CameraController {
+    @GetMapping("health")
+    public void health() {}
+
+    @RequestMapping(value = {"operate", "reset"}, method = {RequestMethod.POST, RequestMethod.PUT})
+    public void operate() {}
+}
+"#;
+        let path = "/project/CameraController.java";
+        host.add_file("application.properties", "server.port=10092\nserver.servlet.context-path=/dji\n");
+        host.open_editor(path, "java", source, &[(10, 4, 10, 4)]);
+
+        let index = index::RouteIndex::from_files(vec![(path.to_string(), source.to_string())]);
+        let expected = ["/web/operate", "/web/reset", "/mapi/operate", "/mapi/reset", "/admin/operate", "/admin/reset"];
+        for method in ["POST", "PUT"] {
+            let actual: std::collections::HashSet<&str> = index.routes.iter()
+                .filter(|route| route.handler == "operate" && route.method == method)
+                .map(|route| route.path.as_str()).collect();
+            assert_eq!(actual, expected.into_iter().collect());
+        }
+
+        let ctx = host.invocation();
+        let mut plugin = RestfulToolkit::default();
+        plugin.run_command(CMD_COPY_FULL_URL, &ctx, None).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some("http://localhost:10092/dji/web/operate"));
+        plugin.run_command(CMD_COPY_URL_PATH, &ctx, None).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some("/dji/web/operate"));
+        plugin.run_command(CMD_COPY_ALL_URL_PATHS, &ctx, None).unwrap();
+        let paths = expected.map(|path| format!("/dji{path}")).join("\n");
+        assert_eq!(host.clipboard().as_deref(), Some(paths.as_str()));
+    }
+
+    #[test]
     fn base_url_comes_from_the_config_files() {
         let host = MockHost::install();
         host.add_file("application.yml", "server:\n  port: 8081\n  servlet:\n    context-path: /gateway\n");
@@ -2853,11 +2927,11 @@ class GimbalController {
     fn spring_mapping_paths_ignore_name_in_copied_url_and_index() {
         let host = MockHost::install();
         let mut plugin = RestfulToolkit::default();
-        for (class_args, prefix) in [
-            (r#"name = "操控3", value = {"web/operate", "mapi/operate"}"#, "/web/operate"),
-            (r#"value = {"web/operate", "mapi/operate"}, name = "操控3""#, "/web/operate"),
-            (r#"name = "操控3", path = "web/operate""#, "/web/operate"),
-            (r#"name = "操控3""#, ""),
+        for (class_args, prefixes) in [
+            (r#"name = "操控3", value = {"web/operate", "mapi/operate"}"#, &["/web/operate", "/mapi/operate"][..]),
+            (r#"value = {"web/operate", "mapi/operate"}, name = "操控3""#, &["/web/operate", "/mapi/operate"]),
+            (r#"name = "操控3", path = "web/operate""#, &["/web/operate"]),
+            (r#"name = "操控3""#, &[""]),
         ] {
             for mapping in ["RequestMapping", "PostMapping", "GetMapping"] {
                 let source = format!(
@@ -2866,11 +2940,12 @@ class GimbalController {
                 let path = "/project/C.java";
                 host.open_editor(path, "java", &source, &[]);
                 plugin.run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
-                assert_eq!(url_of(&host), format!("http://localhost:8080{prefix}/status"));
+                assert_eq!(url_of(&host), format!("http://localhost:8080{}/status", prefixes[0]));
 
                 let index = index::RouteIndex::from_files(vec![(path.to_string(), source)]);
-                assert_eq!(index.routes.len(), 1);
-                assert_eq!(index.routes[0].path, format!("{prefix}/status"));
+                let paths: Vec<_> = index.routes.into_iter().map(|route| route.path).collect();
+                let expected: Vec<_> = prefixes.iter().map(|prefix| format!("{prefix}/status")).collect();
+                assert_eq!(paths, expected);
             }
         }
     }
