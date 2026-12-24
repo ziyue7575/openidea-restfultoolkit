@@ -70,6 +70,9 @@ pub(crate) fn project_root(ctx: &Invocation) -> Option<String> {
 /// 命令 id：复制完整 URL。
 const CMD_COPY_FULL_URL: &str = "copy-full-url";
 
+/// 命令 id：复制 URL 路径。
+const CMD_COPY_URL_PATH: &str = "copy-url-path";
+
 /// 命令 id：重建路由索引。
 const CMD_REFRESH_INDEX: &str = "refresh-index";
 
@@ -191,7 +194,7 @@ impl Plugin for RestfulToolkit {
         self.flush_pending(ctx);
     }
 
-    /// 参数：`id` 为命令 id，`ctx` 为调用上下文，`arg` 本迭代不用（相对 URL 留给后续迭代）。
+    /// 参数：`id` 为命令 id，`ctx` 为调用上下文，`arg` 为命令的可选参数。
     /// 核心流程：按 id 分发到复制或重建索引 → 成功时回报一句文案；未知命令、缺编辑器、
     /// 没解析到映射、缺项目都返回可读错误，不 panic。
     fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -219,6 +222,12 @@ impl Plugin for RestfulToolkit {
                     endpoint.http_method, full_url, endpoint.handler, endpoint.line
                 );
                 Ok(Some(message))
+            }
+            CMD_COPY_URL_PATH => {
+                let (_, full_url) = resolve(ctx)?;
+                let path = path_part(&full_url);
+                let note = copy_text(&path)?;
+                Ok(Some(format!("{note} {path}")))
             }
             CMD_REFRESH_INDEX => {
                 self.details.clear();
@@ -2433,6 +2442,17 @@ public class UserController {
         let message = RestfulToolkit::default().run_command(CMD_COPY_FULL_URL, &host.invocation(), None).unwrap();
         assert!(message.is_some(), "成功时应回报一条消息");
         assert_eq!(url_of(&host), "http://localhost:8080/api/v1/users/{id}");
+    }
+
+    #[test]
+    fn copies_only_the_url_path_with_context_and_path_variables() {
+        let host = MockHost::install();
+        host.add_file("application.properties", "server.port=10092\nserver.servlet.context-path=/dji\n");
+        host.open_editor("/project/UserController.java", "java", CONTROLLER, &[]);
+
+        RestfulToolkit::default().run_command(CMD_COPY_URL_PATH, &host.invocation(), None).unwrap();
+
+        assert_eq!(host.clipboard().as_deref(), Some("/dji/api/v1/users/{id}"));
     }
 
     #[test]
